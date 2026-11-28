@@ -64,7 +64,8 @@ defmodule Absinthe.GraphqlWS.Util do
   end
 
   @doc """
-  Retrieves the JSON library module used to encode and decode transport messages
+  Retrieves the JSON library module used to encode and decode transport messages. Defaults to
+  Elixir's own `JSON`.
   """
-  def json_library, do: Application.get_env(:absinthe_graphql_ws, :json_library, Jason)
+  def json_library, do: Application.get_env(:absinthe_graphql_ws, :json_library, JSON)
 end

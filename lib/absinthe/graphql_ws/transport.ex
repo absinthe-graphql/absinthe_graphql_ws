@@ -24,7 +24,7 @@ defmodule Absinthe.GraphqlWS.Transport do
   @type socket() :: Socket.t()
 
   defmacrop debug(msg), do: quote(do: Logger.debug("[graph-socket@#{inspect(self())}] #{unquote(msg)}"))
-  defmacrop warn(msg), do: quote(do: Logger.warn("[graph-socket@#{inspect(self())}] #{unquote(msg)}"))
+  defmacrop warn(msg), do: quote(do: Logger.warning("[graph-socket@#{inspect(self())}] #{unquote(msg)}"))
 
   @doc """
   Generally this will only receive `:pong` messages in response to our keepalive
@@ -54,7 +54,7 @@ defmodule Absinthe.GraphqlWS.Transport do
 
       {:error, reason} ->
         warn("JSON parse error: #{inspect(reason)}")
-        {:reply, :error, {:text, Message.Error.new("4400")}, socket}
+        close(4400, "Invalid message received", socket)
     end
   end
 
@@ -86,6 +86,15 @@ defmodule Absinthe.GraphqlWS.Transport do
   def handle_info(%Broadcast{event: "subscription:data", payload: payload, topic: topic}, socket) do
     subscription_id = socket.subscriptions[topic]
     {:push, {:text, Message.Next.new(subscription_id, payload.result)}, socket}
+  end
+
+  # The protocol closes a socket that hasn't sent a ConnectionInit in time
+  def handle_info(:connection_init_timeout, %{initialized?: false} = socket) do
+    close(4408, "Connection initialisation timeout", socket)
+  end
+
+  def handle_info(:connection_init_timeout, socket) do
+    {:ok, socket}
   end
 
   def handle_info({:complete, id}, socket) do
@@ -126,11 +135,11 @@ defmodule Absinthe.GraphqlWS.Transport do
         {:ok, payload, socket} ->
           {:reply, :ok, {:text, Message.ConnectionAck.new(payload)}, %{socket | initialized?: true}}
 
-          {:error, socket} ->
-            close(4403, "Forbidden", socket)
+        {:error, socket} ->
+          close(4403, "Forbidden", socket)
 
-          {:error, message, socket} ->
-            close(4403, message, socket)
+        {:error, message, socket} ->
+          close(4403, message, socket)
       end
     else
       {:reply, :ok, {:text, Message.ConnectionAck.new()}, %{socket | initialized?: true}}
@@ -142,8 +151,11 @@ defmodule Absinthe.GraphqlWS.Transport do
   end
 
   def handle_inbound(%{"id" => id, "type" => "subscribe", "payload" => payload}, socket) do
-    payload
-    |> handle_subscribe(id, socket)
+    if id in Map.values(socket.subscriptions) do
+      close(4409, "Subscriber for #{id} already exists", socket)
+    else
+      handle_subscribe(payload, id, socket)
+    end
   end
 
   def handle_inbound(%{"id" => id, "type" => "complete"}, socket) do
@@ -161,7 +173,7 @@ defmodule Absinthe.GraphqlWS.Transport do
         Phoenix.PubSub.unsubscribe(socket.pubsub, topic)
         Absinthe.Subscription.unsubscribe(socket.endpoint, topic)
 
-        {:ok, %{socket | subscriptions: Map.delete(socket.subscriptions, id)}}
+        {:ok, %{socket | subscriptions: Map.delete(socket.subscriptions, topic)}}
 
       _ ->
         {:ok, socket}
@@ -170,6 +182,9 @@ defmodule Absinthe.GraphqlWS.Transport do
 
   def handle_inbound(%{"type" => "ping"}, socket),
     do: {:reply, :ok, {:text, Message.Pong.new()}, socket}
+
+  # A client may send a Pong without a Ping, as a one-way heartbeat
+  def handle_inbound(%{"type" => "pong"}, socket), do: {:ok, socket}
 
   def handle_inbound(msg, socket) do
     warn("unhandled message #{inspect(msg)}")
@@ -185,7 +200,10 @@ defmodule Absinthe.GraphqlWS.Transport do
     with %{schema: schema} <- socket.absinthe,
          {:ok, variables} <- parse_variables(payload),
          {:ok, query} <- parse_query(payload) do
-      opts = socket.absinthe.opts |> Keyword.merge(variables: variables)
+      opts =
+        socket.absinthe.opts
+        |> Keyword.merge(variables: variables)
+        |> put_operation_name(payload)
 
       Absinthe.Logger.log_run(:debug, {
         query,
@@ -210,6 +228,12 @@ defmodule Absinthe.GraphqlWS.Transport do
 
   defp parse_variables(%{"variables" => variables}) when is_map(variables), do: {:ok, variables}
   defp parse_variables(_), do: {:ok, %{}}
+
+  # Picks which operation to run when the document has several
+  defp put_operation_name(opts, %{"operationName" => name}) when is_binary(name),
+    do: Keyword.put(opts, :operation_name, name)
+
+  defp put_operation_name(opts, _payload), do: opts
 
   def pipeline(schema, options) do
     schema

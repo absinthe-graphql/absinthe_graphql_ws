@@ -1,19 +1,24 @@
 defmodule Test.Client do
+  @moduledoc """
+  A raw websocket client for the tests, which sends and receives the protocol's messages as
+  they are, so the tests can check exactly what the server does.
+  """
+
   use GenServer
   require Logger
 
   defstruct [
-    :gun,
-    :gun_process_monitor,
-    :gun_stream_ref,
-    :caller_ref,
+    :conn,
+    :ref,
+    :websocket,
+    :caller,
     :timeout_ref,
     connected?: false,
     reply_buffer: []
   ]
 
-  def start, do: GenServer.start(__MODULE__, [])
-  def start_link, do: GenServer.start_link(__MODULE__, [])
+  def start(path \\ Test.Site.Endpoint.socket()), do: GenServer.start(__MODULE__, path)
+  def start_link(path \\ Test.Site.Endpoint.socket()), do: GenServer.start_link(__MODULE__, path)
 
   def close(pid) do
     :ok = GenServer.call(pid, :close)
@@ -22,112 +27,129 @@ defmodule Test.Client do
 
   def connected?(pid), do: GenServer.call(pid, :get_connected)
 
+  # Returns the frames received since the last call, in the order they arrived. Waits up to a
+  # second for one if none has arrived yet.
   def get_new_replies(pid), do: GenServer.call(pid, :get_new_replies, 5000)
-  def push(pid, message), do: GenServer.call(pid, {:push, message})
 
-  def init(_args) do
-    host = to_charlist(Test.Site.host())
-    port = Test.Site.port()
-    path = Test.Site.Endpoint.socket()
+  def push(pid, message), do: GenServer.call(pid, {:push, JSON.encode!(message)})
 
-    with {:ok, gun_pid} <- :gun.open(host, port, %{retry: 0}),
-         {:ok, _protocol} <- :gun.await_up(gun_pid, :timer.seconds(5)),
-         stream_ref <- :gun.ws_upgrade(gun_pid, path),
-         :ok <- wait_for_upgrade() do
-      debug("init, gun_pid: #{inspect(gun_pid)}")
-      ref = Process.monitor(gun_pid)
+  # Sends the text as it is, without encoding it as JSON
+  def push_text(pid, text), do: GenServer.call(pid, {:push, text})
 
-      {:ok,
-       __struct__(
-         connected?: true,
-         gun: gun_pid,
-         gun_process_monitor: ref,
-         gun_stream_ref: stream_ref
-       )}
+  # Dialyzer on Erlang 29 decides from Mint.WebSocket's types that Mint.WebSocket.new/4 can never
+  # succeed, so it flags the code that handles its success. The tests show it does.
+  @dialyzer {:nowarn_function, init: 1, await_upgrade: 2, await_upgrade: 3}
+
+  @impl GenServer
+  def init(path) do
+    headers = [{"sec-websocket-protocol", "graphql-transport-ws"}]
+
+    with {:ok, conn} <- Mint.HTTP.connect(:http, Test.Site.host(), Test.Site.port(), protocols: [:http1]),
+         {:ok, conn, ref} <- Mint.WebSocket.upgrade(:ws, conn, path, headers),
+         {:ok, conn, websocket} <- await_upgrade(conn, ref) do
+      {:ok, %__MODULE__{conn: conn, ref: ref, websocket: websocket, connected?: true}}
+    else
+      {:error, reason} -> {:stop, reason}
+      {:error, _conn, reason} -> {:stop, reason}
     end
   end
 
+  @impl GenServer
   def handle_call(:get_connected, _from, state), do: {:reply, state.connected?, state}
 
-  def handle_call(:get_new_replies, caller_ref, %{caller_ref: nil} = state) do
+  def handle_call(:get_new_replies, from, %{caller: nil} = state) do
     if state.reply_buffer == [] do
       timeout_ref = Process.send_after(self(), :get_replies_timeout, 1000)
-      {:noreply, %{state | caller_ref: caller_ref, timeout_ref: timeout_ref}}
+      {:noreply, %{state | caller: from, timeout_ref: timeout_ref}}
     else
-      {:reply, {:ok, state.reply_buffer}, %{state | reply_buffer: []}}
+      {:reply, {:ok, Enum.reverse(state.reply_buffer)}, %{state | reply_buffer: []}}
     end
   end
 
-  def handle_call({:push, %{} = message}, _from, state) do
-    :gun.ws_send(state.gun, {:text, Jason.encode!(message)})
-    {:reply, :ok, state}
+  def handle_call({:push, text}, _from, state) do
+    {:reply, :ok, send_frame(state, {:text, text})}
   end
 
   def handle_call(:close, _from, state) do
-    Process.demonitor(state.gun_process_monitor)
-    :ok = :gun.close(state.gun)
-    {:reply, :ok, state}
+    if state.connected?, do: Mint.HTTP.close(state.conn)
+    {:reply, :ok, %{state | connected?: false}}
   end
 
-  def handle_info({:DOWN, _ref, :process, pid, reason}, state) do
-    debug("Process went down: #{inspect(pid)}, #{inspect(reason)}")
-    {:noreply, %{state | connected?: false}}
+  @impl GenServer
+  def handle_info(:get_replies_timeout, %{caller: caller} = state) when not is_nil(caller) do
+    GenServer.reply(caller, {:ok, Enum.reverse(state.reply_buffer)})
+    {:noreply, %{state | caller: nil, reply_buffer: [], timeout_ref: nil}}
   end
 
-  def handle_info({:gun_error, pid, _stream_ref, reason}, state) do
-    debug("gun error: #{inspect(pid)}, #{inspect(reason)}")
-    {:stop, reason, state}
-  end
+  def handle_info(message, state) do
+    case Mint.WebSocket.stream(state.conn, message) do
+      {:ok, conn, responses} ->
+        {:noreply, handle_responses(%{state | conn: conn}, responses)}
 
-  def handle_info({:gun_ws, _pid, _stream_ref, frame}, %{caller_ref: ref, timeout_ref: timeout_ref} = state)
-      when not is_nil(ref) and is_reference(timeout_ref) do
-    Process.cancel_timer(timeout_ref)
-    GenServer.reply(ref, {:ok, [frame | state.reply_buffer]})
-    {:noreply, %{state | caller_ref: nil, reply_buffer: [], timeout_ref: nil}}
-  end
+      # The server closed the connection
+      {:error, conn, _reason, responses} ->
+        state = handle_responses(%{state | conn: conn}, responses)
+        {:noreply, %{state | connected?: false}}
 
-  def handle_info({:gun_ws, _pid, _stream_ref, frame}, state) do
-    {:noreply, %{state | reply_buffer: [frame | state.reply_buffer]}}
-  end
-
-  def handle_info({:gun_down, _pid, :ws, :closed, _, _}, state) do
-    warn("gun down")
-    {:noreply, %{state | connected?: false}}
-  end
-
-  def handle_info(:get_replies_timeout, %{caller_ref: ref} = state)
-      when not is_nil(ref) do
-    debug("get_replies timeout")
-    GenServer.reply(ref, {:ok, state.reply_buffer})
-    {:noreply, %{state | caller_ref: nil, reply_buffer: [], timeout_ref: nil}}
-  end
-
-  def handle_info(msg, state) do
-    warn("unhandled handle_info: #{inspect(msg)}")
-    {:noreply, state}
-  end
-
-  def terminate(reason, _state) do
-    debug("terminate: #{inspect(reason)}")
-    :ok
-  end
-
-  defp wait_for_upgrade do
-    receive do
-      {:gun_upgrade, _pid, _stream_ref, ["websocket"], _headers} ->
-        :ok
-
-      {:gun_response, _pid, _stream_ref, _, status, _headers} ->
-        {:error, status}
-
-      {:gun_error, _pid, _stream_ref, reason} ->
-        {:error, reason}
-    after
-      1000 ->
-        exit(:timeout)
+      :unknown ->
+        Logger.warning("[client@#{inspect(self())}] unhandled handle_info: #{inspect(message)}")
+        {:noreply, state}
     end
   end
 
-  defp debug(msg), do: Logger.debug("[client@#{inspect(self())}] #{msg}")
-  defp warn(msg), do: Logger.warn("[client@#{inspect(self())}] #{msg}")
+  defp handle_responses(state, responses) do
+    Enum.reduce(responses, state, fn
+      {:data, _ref, data}, state ->
+        {:ok, websocket, frames} = Mint.WebSocket.decode(state.websocket, data)
+        Enum.reduce(frames, %{state | websocket: websocket}, &receive_frame/2)
+
+      _response, state ->
+        state
+    end)
+  end
+
+  # Ping frames are the server's keepalive, which a client answers with a pong frame
+  defp receive_frame({:ping, data}, state), do: send_frame(state, {:pong, data})
+
+  defp receive_frame(frame, %{caller: caller} = state) when not is_nil(caller) do
+    Process.cancel_timer(state.timeout_ref)
+    GenServer.reply(caller, {:ok, Enum.reverse([frame | state.reply_buffer])})
+    %{state | caller: nil, reply_buffer: [], timeout_ref: nil}
+  end
+
+  defp receive_frame(frame, state) do
+    %{state | reply_buffer: [frame | state.reply_buffer]}
+  end
+
+  defp send_frame(state, frame) do
+    {:ok, websocket, data} = Mint.WebSocket.encode(state.websocket, frame)
+    {:ok, conn} = Mint.WebSocket.stream_request_body(state.conn, state.ref, data)
+    %{state | conn: conn, websocket: websocket}
+  end
+
+  # Waits for the server's reply to the upgrade request. A refusal is `{:error, status}`.
+  defp await_upgrade(conn, ref, responses \\ []) do
+    receive do
+      message ->
+        {:ok, conn, more} = Mint.WebSocket.stream(conn, message)
+        responses = responses ++ more
+
+        if {:done, ref} in responses do
+          [status] = for {:status, ^ref, status} <- responses, do: status
+          headers = Enum.flat_map(responses, fn response -> response_headers(response, ref) end)
+
+          case Mint.WebSocket.new(conn, ref, status, headers) do
+            {:ok, conn, websocket} -> {:ok, conn, websocket}
+            {:error, _conn, _reason} -> {:error, status}
+          end
+        else
+          await_upgrade(conn, ref, responses)
+        end
+    after
+      5000 -> {:error, :timeout}
+    end
+  end
+
+  defp response_headers({:headers, ref, headers}, ref), do: headers
+  defp response_headers(_response, _ref), do: []
 end

@@ -5,10 +5,9 @@ Add `absinthe_graphql_ws` to deps:
 ```elixir
 def deps do
   [
-    {:absinthe, "~> 1.6"},
-    {:absinthe_graphql_ws, github: "geometerio/absinthe_graphql_ws"},
-    {:jason, "~> 1.2"}, # or compatible JSON library
-    {:phoenix, "~> 1.5"}
+    {:absinthe, "~> 1.7"},
+    {:absinthe_graphql_ws, github: "absinthe-graphql/absinthe_graphql_ws"},
+    {:phoenix, "~> 1.7"}
     # ...
   ]
 end
@@ -16,8 +15,8 @@ end
 
 ## Configuration
 
-`absinthe_graphql_ws` defaults to using [Jason](https://hex.pm/packages/jason) for JSON encoding and
-decoding. This can be configured as follows:
+`absinthe_graphql_ws` defaults to using Elixir's own `JSON` module for JSON encoding and decoding.
+This can be configured as follows:
 
 ```elixir
 config :absinthe_graphql_ws, :json_library, MyJSONLibrary
@@ -42,6 +41,19 @@ socket "/api/graphql-ws", MyAppWeb.GraphqlWSSocket,
   websocket: [path: "", subprotocols: ["graphql-transport-ws"]]
 ```
 
+## Options
+
+- `keepalive` - how often in milliseconds to send a `ping` control frame. Defaults to 30 seconds.
+- `connection_init_timeout` - how long in milliseconds the client has to send `connection_init`,
+  before the socket is closed with `4408`. Defaults to 30 seconds.
+- `pipeline` - a `{module, function}` tuple that builds the Absinthe pipeline for each message.
+
+```elixir
+defmodule MyAppWeb.GraphqlWSSocket do
+  use Absinthe.GraphqlWS.Socket, schema: MyAppWeb.Schema, connection_init_timeout: 10_000
+end
+```
+
 ## Optional callbacks
 
 #### handle_init/2
@@ -51,6 +63,8 @@ connection. By default, the socket will reply with a `connection_ack` message in
 payload.
 
 If `c:Absinthe.GraphqlWS.Socket.handle_init/2` is implemented on the socket, then it will be called.
+Returning `{:ok, payload, socket}` acknowledges the connection. Returning `{:error, socket}` or
+`{:error, reason, socket}` rejects it, closing the socket with `4403`.
 
 #### handle_message/2
 
