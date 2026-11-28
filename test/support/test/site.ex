@@ -16,6 +16,10 @@ defmodule Test.Site do
     end
   end
 
+  defmodule ShortInitTimeoutSocket do
+    use Absinthe.GraphqlWS.Socket, schema: Test.Site.Schema, connection_init_timeout: 100
+  end
+
   defmodule Resolvers do
     @thing_one %{id: 1, name: "one"}
     @thing_two %{id: 2, name: "two"}
@@ -117,7 +121,7 @@ defmodule Test.Site do
 
     defp pubsub_name,
       do:
-        Application.get_env(:absinthe_graphql_ws, Test.Site.Endpoint)
+        Elixir.Application.get_env(:absinthe_graphql_ws, Test.Site.Endpoint)
         |> Keyword.fetch!(:pubsub_server)
   end
 
@@ -184,26 +188,15 @@ defmodule Test.Site do
              subprotocols: ["graphql-transport-ws"]
            ]
 
+    @short_init_timeout_socket "/graphql-short-init-timeout"
+    def short_init_timeout_socket, do: @short_init_timeout_socket
+
+    socket @short_init_timeout_socket,
+           Test.Site.ShortInitTimeoutSocket,
+           websocket: [path: "", subprotocols: ["graphql-transport-ws"]]
+
     plug(Plug.Head)
     plug(Test.Site.Router)
-
-    @doc false
-    def init(:supervisor, config) do
-      {
-        :ok,
-        Keyword.merge(
-          config,
-          debug_errors: false,
-          http: [
-            port: Test.Site.port()
-          ],
-          https: false,
-          secret_key_base: String.duplicate("abcdefgh", 8),
-          server: true,
-          url: [host: Test.Site.host()]
-        )
-      }
-    end
   end
 
   def socket_url, do: Router.Helpers.url(Endpoint) |> URI.merge("/graphql") |> URI.to_string()

@@ -1,41 +1,24 @@
 defmodule Absinthe.GraphqlWS.ClientTest do
-  # cannot run asynchronously because it makes http requests to the API
+  # Not async, as the tests share the test site's server
   use ExUnit.Case
   alias Absinthe.GraphqlWS.Client
 
-  defmodule FakeTransport do
-    def ws_send(_pid, _message) do
-    end
-
-    def close(_pid) do
-      :ok
-    end
-  end
-
-  defmodule FakeMonitor do
-    def demonitor(_pid) do
-    end
-  end
-
-  setup do
-    [caller_pid: 222, gun_pid: 111]
-  end
+  @things_query """
+  query {
+    things {
+      id
+      name
+    }
+  }
+  """
 
   describe "start" do
-    test "it initializes the connection" do
-      {:ok, client} = Client.start(Test.Site.socket_url())
-      state = :sys.get_state(client)
-      %{gun: _pid} = state
-      %{gun_process_monitor: _ref} = state
-      %{gun_stream_ref: _stream_ref} = state
-      %{monitor: Process} = state
-      %{queries: %{}} = state
-      %{listeners: %{}} = state
-      %{transport: :gun} = state
+    test "connects and is acknowledged" do
+      assert {:ok, client} = Client.start(Test.Site.socket_url())
       assert :ok = Client.close(client)
     end
 
-    test "returns an error on multiple connection_init" do
+    test "returns the close code when the server closes the socket" do
       {:ok, client} = Client.start(Test.Site.socket_url())
       ref = Process.monitor(client)
 
@@ -46,131 +29,83 @@ defmodule Absinthe.GraphqlWS.ClientTest do
     end
   end
 
-  describe "handle_call" do
-    test "push connection init stores the caller with key connection_init", %{caller_pid: caller_pid, gun_pid: gun_pid} do
-      {:noreply, state} =
-        Client.handle_call({:push, %{type: "connection_init"}}, caller_pid, %{queries: %{}, listeners: %{}, gun: gun_pid, transport: FakeTransport})
-
-      assert(state.queries == %{"connection_init" => caller_pid})
-      assert(state.gun == gun_pid)
-    end
-
-    test "push message with id stores the caller on the id", %{caller_pid: caller_pid, gun_pid: gun_pid} do
-      message_id = "bapbapaloobaabapbamboo"
-
-      {:noreply, state} = Client.handle_call({:push, %{id: message_id}}, caller_pid, %{queries: %{}, gun: gun_pid, transport: FakeTransport})
-      assert(state.queries == %{message_id => caller_pid})
-      assert(state.gun == gun_pid)
-    end
-
-    test "sending close", %{caller_pid: caller_pid, gun_pid: gun_pid} do
-      state = %{gun_process_monitor: 333, gun: gun_pid, transport: FakeTransport, monitor: FakeMonitor}
-      assert {:reply, :ok, ^state} = Client.handle_call(:close, caller_pid, state)
-    end
-  end
-
-  describe "handle_info" do
-    setup do
-      [state: %{"fake-state" => "tastes-great"}]
-    end
-
-    test "DOWN stops the server", %{caller_pid: caller_pid, state: state} do
-      assert {:stop, "end-of-test", ^state} = Client.handle_info({:DOWN, "fake-ref", :process, caller_pid, "end-of-test"}, state)
-    end
-
-    test "gun_error stops the server", %{caller_pid: caller_pid, state: state} do
-      assert {:stop, "end-of-test", ^state} = Client.handle_info({:gun_error, caller_pid, "stream-ref", "end-of-test"}, state)
-    end
-
-    test "gun_ws handles completed requests and removes them from the query map", %{caller_pid: caller_pid} do
-      payload = Jason.encode!(%{id: "easy-message-id", type: "complete"})
-      state = %{queries: %{"easy-message-id" => 500, "other-message-id" => 501}, listeners: %{}}
-
-      assert(
-        {:noreply, %{queries: %{"other-message-id" => 501}, listeners: %{}}} =
-          Client.handle_info({:gun_ws, caller_pid, "stream-ref", {:text, payload}}, state)
-      )
-    end
-
-    test "gun_ws handles completed subscription feeds and removes them from the listeners map", %{caller_pid: caller_pid} do
-      payload = Jason.encode!(%{id: "easy-message-id", type: "complete"})
-      state = %{listeners: %{"easy-message-id" => 500, "other-message-id" => 501}, queries: %{}}
-
-      assert(
-        {:noreply, %{queries: %{}, listeners: %{"other-message-id" => 501}}} =
-          Client.handle_info({:gun_ws, caller_pid, "stream-ref", {:text, payload}}, state)
-      )
-    end
-
-    test "gun_ws forwards requested info to the process named in the query map", %{caller_pid: caller_pid} do
-      message = %{"id" => "easy-message-id", "type" => "next", "data" => "foo"}
-      state = %{listeners: %{}, queries: %{"easy-message-id" => {self(), :tag}, "other-message-id" => 501}}
-
-      assert({:noreply, ^state} = Client.handle_info({:gun_ws, caller_pid, "stream-ref", {:text, Jason.encode!(message)}}, state))
-
-      assert_received({:tag, {:ok, ^message}})
-    end
-
-    test "gun_ws forwards requested info to the subscribers named in the listeners map", %{caller_pid: caller_pid} do
-      message = %{"id" => "easy-message-id", "type" => "next", "payload" => "foo"}
-
-      state = %{
-        listeners: %{"easy-message-id" => self(), "other-message-id" => 222},
-        queries: %{"easy-message-id" => {self(), :tag}, "other-message-id" => 501}
-      }
-
-      assert({:noreply, ^state} = Client.handle_info({:gun_ws, caller_pid, "stream-ref", {:text, Jason.encode!(message)}}, state))
-
-      assert_received({:subscription, "easy-message-id", "foo"})
-    end
-
-    test "gun_ws forwards connection_ack to the process requesting connection_init", %{caller_pid: caller_pid} do
-      message = %{"type" => "connection_ack"}
-      state = %{queries: %{"connection_init" => {self(), :tag}, "other-message-id" => 501}, listeners: %{}}
-
-      assert(
-        {:noreply, %{queries: %{"other-message-id" => 501}, listeners: %{}}} =
-          Client.handle_info({:gun_ws, caller_pid, "stream-ref", {:text, Jason.encode!(message)}}, state)
-      )
-
-      assert_received({:tag, {:ok, ^message}})
-    end
-  end
-
   describe "query" do
     setup do
       {:ok, client} = Client.start(Test.Site.socket_url())
+      on_exit(fn -> if Process.alive?(client), do: Client.close(client) end)
       [client: client]
     end
 
-    @gql """
-    query {
-      things {
-        id
-        name
-      }
-    }
-    """
-    test "it returns the data you asked for", %{client: client} do
-      assert({:ok, %{"data" => %{"things" => [%{"id" => 1, "name" => "one"}, %{"id" => 2, "name" => "two"}]}}} = Client.query(client, @gql))
+    test "returns the data you asked for", %{client: client} do
+      assert {:ok, %{"data" => %{"things" => [%{"id" => 1, "name" => "one"}, %{"id" => 2, "name" => "two"}]}}} =
+               Client.query(client, @things_query)
     end
 
-    @gql """
-    mutation ChangeThing($id: Int! $name: String!) {
-      change_thing(id: $id, name: $name) {
-        id
-        name
+    test "passes the variables", %{client: client} do
+      gql = """
+      query Thing($name: String!) {
+        thing(name: $name) {
+          name
+        }
       }
-    }
-    """
-    test "it returns errors when there is a problem", %{client: client} do
+      """
+
+      assert {:ok, %{"data" => %{"thing" => %{"name" => "two"}}}} = Client.query(client, gql, %{name: "two"})
+    end
+
+    test "returns errors when there is a problem", %{client: client} do
+      gql = """
+      mutation ChangeThing($id: Int! $name: String!) {
+        change_thing(id: $id, name: $name) {
+          id
+          name
+        }
+      }
+      """
+
       assert {:ok,
               [
                 %{"locations" => [%{"column" => 16, "line" => 2}], "message" => "In argument \"id\": Expected type \"Int!\", found null."},
                 %{"locations" => [%{"column" => 25, "line" => 2}], "message" => "In argument \"name\": Expected type \"String!\", found null."},
                 %{"locations" => [%{"column" => 22, "line" => 1}], "message" => "Variable \"id\": Expected non-null, found null."},
                 %{"locations" => [%{"column" => 32, "line" => 1}], "message" => "Variable \"name\": Expected non-null, found null."}
-              ]} = Client.query(client, @gql)
+              ]} = Client.query(client, gql)
+    end
+
+    test "answers several queries in a row", %{client: client} do
+      assert {:ok, %{"data" => %{"things" => [_, _]}}} = Client.query(client, @things_query)
+      assert {:ok, %{"data" => %{"things" => [_, _]}}} = Client.query(client, @things_query)
+    end
+  end
+
+  describe "subscribe" do
+    setup do
+      {:ok, client} = Client.start(Test.Site.socket_url())
+      on_exit(fn -> if Process.alive?(client), do: Client.close(client) end)
+      [client: client]
+    end
+
+    test "sends each update to the handler", %{client: client} do
+      gql = """
+      subscription ThingChanges($id: Int!) {
+        thing_changes(id: $id) {
+          id
+          name
+        }
+      }
+      """
+
+      assert {:ok, id} = Client.subscribe(client, gql, %{id: 2}, self())
+
+      # The server handles a socket's messages in order, so the subscription is registered once
+      # a later query is answered
+      {:ok, _} = Client.query(client, @things_query)
+
+      Absinthe.Subscription.publish(Test.Site.Endpoint, %{name: "blue"}, thing_changes: "2")
+      assert_receive {:subscription, ^id, %{"data" => %{"thing_changes" => %{"id" => 2, "name" => "blue"}}}}
+
+      Absinthe.Subscription.publish(Test.Site.Endpoint, %{name: "green"}, thing_changes: "2")
+      assert_receive {:subscription, ^id, %{"data" => %{"thing_changes" => %{"id" => 2, "name" => "green"}}}}
     end
   end
 end

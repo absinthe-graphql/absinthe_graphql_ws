@@ -9,16 +9,19 @@ defmodule AbsintheGraphqlWS.MixProject do
       description: "Add graphql-ws websocket transport for Absinthe",
       dialyzer: dialyzer(),
       docs: docs(),
-      elixir: "~> 1.12",
+      elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
-      homepage_url: "https://github.com/geometerio/absinthe_graphql_ws",
+      homepage_url: "https://github.com/absinthe-graphql/absinthe_graphql_ws",
       name: "AbsintheGrahqlWS",
       package: package(),
-      preferred_cli_env: [credo: :test, dialyzer: :test],
-      source_url: "https://github.com/geometerio/absinthe_graphql_ws",
+      source_url: "https://github.com/absinthe-graphql/absinthe_graphql_ws",
       start_permanent: Mix.env() == :prod,
       version: @version
     ]
+  end
+
+  def cli do
+    [preferred_envs: [credo: :test, dialyzer: :test]]
   end
 
   def application do
@@ -29,26 +32,25 @@ defmodule AbsintheGraphqlWS.MixProject do
 
   defp deps do
     [
-      {:absinthe, "~> 1.6"},
-      {:absinthe_phoenix, "> 0.0.0"},
-      {:benchee, "> 0.0.0", only: [:bench]},
-      {:credo, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:cowlib, "~> 2.8", only: :test, override: true},
-      {:dialyxir, "~> 1.0", only: [:dev, :test], runtime: false},
-      {:eljiffy, "> 0.0.0", only: [:bench]},
-      {:ex_doc, "~> 0.24", only: :dev, runtime: false},
-      {:gun, "~> 1.3", only: [:test]},
-      {:jason, "~> 1.2", optional: true},
-      {:markdown_formatter, "~> 0.5"},
-      {:mix_audit, "~> 1.0", only: [:dev, :test], runtime: false},
-      {:phoenix, "~> 1.5"},
-      {:plug_cowboy, "~> 2.5", only: :test, override: true}
+      {:absinthe, "~> 1.7"},
+      {:absinthe_phoenix, "~> 2.0"},
+      {:bandit, "~> 1.5", only: :test},
+      {:benchee, "~> 1.3", only: :bench},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:eljiffy, "~> 1.3", only: :bench},
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      {:jason, "~> 1.4", optional: true},
+      {:markdown_formatter, "~> 0.6", only: :dev, runtime: false},
+      {:mint_web_socket, "~> 1.0", optional: true},
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+      {:phoenix, "~> 1.7"}
     ]
   end
 
   defp dialyzer do
     [
-      plt_add_apps: [:ex_unit, :mix, :jason],
+      plt_add_apps: [:ex_unit, :mix],
       plt_add_deps: :app_tree,
       plt_file: {:no_warn, "priv/plts/dialyzer.plt"}
     ]
@@ -93,7 +95,7 @@ defmodule AbsintheGraphqlWS.MixProject do
     [
       licenses: ["MIT", "Apache-2.0"],
       maintainers: ["Geometer"],
-      links: %{"GitHub" => "https://github.com/geometerio/absinthe_graphql_ws"}
+      links: %{"GitHub" => "https://github.com/absinthe-graphql/absinthe_graphql_ws"}
     ]
   end
 end

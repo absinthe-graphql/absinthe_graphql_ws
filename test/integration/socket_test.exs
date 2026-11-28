@@ -10,11 +10,7 @@ defmodule Absinthe.GraphqlWS.SocketTest do
   def send_connection_init(%{client: client}) do
     :ok = Test.Client.push(client, %{type: "connection_init"})
 
-    assert {:ok,
-            [
-              {:text, Jason.encode!(%{"type" => "connection_ack", "payload" => %{}})}
-            ]} ==
-             Test.Client.get_new_replies(client)
+    assert_json_received(client, %{"type" => "connection_ack", "payload" => %{}})
 
     :ok
   end
@@ -33,13 +29,26 @@ defmodule Absinthe.GraphqlWS.SocketTest do
 
   defp assert_json_received(client, payload) do
     assert {:ok, [{:text, json}]} = Test.Client.get_new_replies(client)
-    assert json == Jason.encode!(payload)
+    # Compared decoded, as the order of the keys in the JSON isn't fixed
+    assert JSON.decode!(json) == payload
   end
 
   describe "initialization" do
     test "starts and stops" do
       assert {:ok, client} = Test.Client.start()
       Test.Client.close(client)
+    end
+  end
+
+  describe "use Absinthe.GraphqlWS.Socket" do
+    test "requires a schema" do
+      assert_raise ArgumentError, ~r/must specify `:schema`/, fn ->
+        Code.compile_string("""
+        defmodule Test.SocketWithoutSchema do
+          use Absinthe.GraphqlWS.Socket
+        end
+        """)
+      end
     end
   end
 
@@ -63,6 +72,47 @@ defmodule Absinthe.GraphqlWS.SocketTest do
 
       :ok = Test.Client.push(client, %{type: "connection_init"})
       assert_socket_closed(client, 4429, "Too many initialisation requests")
+    end
+  end
+
+  describe "without a ConnectionInit" do
+    test "closes the socket with 4408 once the timeout passes" do
+      assert {:ok, client} = Test.Client.start(Test.Site.Endpoint.short_init_timeout_socket())
+      on_exit(fn -> Test.Client.close(client) end)
+
+      assert_socket_closed(client, 4408, "Connection initialisation timeout")
+    end
+
+    test "keeps the socket open after the timeout once ConnectionInit was sent" do
+      assert {:ok, client} = Test.Client.start(Test.Site.Endpoint.short_init_timeout_socket())
+      on_exit(fn -> Test.Client.close(client) end)
+      send_connection_init(%{client: client})
+
+      Process.sleep(200)
+
+      :ok = Test.Client.push(client, %{type: "ping"})
+      assert_json_received(client, %{"type" => "pong", "payload" => %{}})
+    end
+  end
+
+  describe "on a message that isn't JSON" do
+    setup [:setup_client, :send_connection_init]
+
+    test "closes the socket with 4400", %{client: client} do
+      :ok = Test.Client.push_text(client, "not json")
+      assert_socket_closed(client, 4400, "Invalid message received")
+    end
+  end
+
+  describe "on Pong" do
+    setup [:setup_client, :send_connection_init]
+
+    test "keeps the socket open, as a client may send one as a heartbeat", %{client: client} do
+      :ok = Test.Client.push(client, %{type: "pong"})
+      assert {:ok, []} = Test.Client.get_new_replies(client)
+
+      :ok = Test.Client.push(client, %{type: "ping"})
+      assert_json_received(client, %{"type" => "pong", "payload" => %{}})
     end
   end
 
@@ -139,6 +189,41 @@ defmodule Absinthe.GraphqlWS.SocketTest do
       assert_json_received(client, %{
         "payload" => %{},
         "type" => "complete",
+        "id" => id
+      })
+    end
+  end
+
+  describe "on Subscribe with a document of several operations" do
+    setup [:setup_client, :send_connection_init]
+
+    test "runs the operation named by operationName", %{client: client} do
+      id = "named-operation"
+
+      query = """
+      query One {
+        thing(name: "one") {
+          name
+        }
+      }
+
+      query Two {
+        thing(name: "two") {
+          name
+        }
+      }
+      """
+
+      :ok =
+        Test.Client.push(client, %{
+          id: id,
+          type: "subscribe",
+          payload: %{query: query, operationName: "Two"}
+        })
+
+      assert_json_received(client, %{
+        "payload" => %{"data" => %{"thing" => %{"name" => "two"}}},
+        "type" => "next",
         "id" => id
       })
     end
@@ -261,6 +346,67 @@ defmodule Absinthe.GraphqlWS.SocketTest do
 
       Absinthe.Subscription.publish(Test.Site.Endpoint, %{name: "true"}, thing_changes: "2")
       assert {:ok, []} = Test.Client.get_new_replies(client)
+    end
+
+    test "closes the socket with 4409 when the id is already subscribed", %{client: client} do
+      id = "subscribed-twice"
+
+      message = %{
+        id: id,
+        type: "subscribe",
+        payload: %{
+          query: """
+          subscription ThingChanges($id: Int!) {
+            thing_changes(id: $id) {
+              id
+              name
+            }
+          }
+          """,
+          variables: %{id: 2}
+        }
+      }
+
+      :ok = Test.Client.push(client, message)
+      assert {:ok, []} = Test.Client.get_new_replies(client)
+
+      :ok = Test.Client.push(client, message)
+      assert_socket_closed(client, 4409, "Subscriber for subscribed-twice already exists")
+    end
+
+    test "lets the client reuse an id once it has completed that subscription", %{client: client} do
+      id = "subscribed-again"
+
+      message = %{
+        id: id,
+        type: "subscribe",
+        payload: %{
+          query: """
+          subscription ThingChanges($id: Int!) {
+            thing_changes(id: $id) {
+              id
+              name
+            }
+          }
+          """,
+          variables: %{id: 2}
+        }
+      }
+
+      :ok = Test.Client.push(client, message)
+      :ok = Test.Client.push(client, %{id: id, type: "complete"})
+      :ok = Test.Client.push(client, message)
+      assert {:ok, []} = Test.Client.get_new_replies(client)
+
+      Absinthe.Subscription.publish(Test.Site.Endpoint, %{name: "blue"}, thing_changes: "2")
+
+      assert_json_received(client, %{
+        "payload" => %{
+          "data" => %{"thing_changes" => %{"id" => 2, "name" => "blue"}}
+        },
+        "type" => "next",
+        "id" => id
+      })
     end
 
     test "correct error payload for subscription failure", %{client: client} do
