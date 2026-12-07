@@ -25,6 +25,11 @@ end
 
 ## Usage
 
+> **Note:** the socket's default pipeline is `Absinthe.Pipeline.for_document/2`, not the pipeline
+> configured for `Absinthe.Plug`. If your HTTP pipeline adds custom phases or relies on Plug options
+> such as `:analyze_complexity`, provide the equivalent to the socket with the `:pipeline` option. See
+> the installation guide and `Absinthe.GraphqlWS.Socket`.
+
 ### Using the websocket client
 
 ```elixir

@@ -20,6 +20,54 @@ defmodule Absinthe.GraphqlWS.Socket do
   If an alternate pipeline function is provided, it must accept the arguments `schema` and `options`. These
   options include the current context and any variables that are included with the requested query.
 
+  > #### Pipelines are configured separately for the socket and `Absinthe.Plug` {: .info}
+  >
+  > The socket's default pipeline is `Absinthe.Pipeline.for_document/2`. It is **not** the pipeline
+  > configured for `Absinthe.Plug`, and the two are not shared automatically. If your HTTP endpoint
+  > customizes its pipeline (custom phases, custom error handling), or sets pipeline-related options on
+  > `Absinthe.Plug` (such as `:analyze_complexity` and `:max_complexity`), provide the equivalent through
+  > the `:pipeline` option, otherwise they do not apply to operations sent over the websocket.
+
+  To keep the two transports consistent, define the shared phases in one place and use them from both.
+  `Absinthe.Plug` calls its pipeline function with a config map, while this socket calls it with the
+  schema, so each side needs a small wrapper. Pipeline-related options (here, complexity analysis) are
+  passed to `Absinthe.Pipeline.for_document/2` on the socket side explicitly:
+
+      defmodule MyAppWeb.GraphqlPipeline do
+        # For Absinthe.Plug: `pipeline: {MyAppWeb.GraphqlPipeline, :plug}`
+        def plug(config, options) do
+          config
+          |> Absinthe.Plug.default_pipeline(options)
+          |> add_shared_phases()
+        end
+
+        # For the socket: `pipeline: {MyAppWeb.GraphqlPipeline, :socket}`
+        def socket(schema, options) do
+          schema
+          |> Absinthe.Pipeline.for_document(Keyword.merge(options, analyze_complexity: true, max_complexity: 250))
+          |> add_shared_phases()
+        end
+
+        # Phases that should run for both transports.
+        defp add_shared_phases(pipeline) do
+          Absinthe.Pipeline.insert_after(pipeline, Absinthe.Phase.Document.Complexity.Analysis, MyApp.Phase.CustomCheck)
+        end
+      end
+
+      # router.ex
+      forward "/api", Absinthe.Plug,
+        schema: MyAppWeb.Schema,
+        analyze_complexity: true,
+        max_complexity: 250,
+        pipeline: {MyAppWeb.GraphqlPipeline, :plug}
+
+      # graphql socket
+      defmodule MyAppWeb.GraphqlWSSocket do
+        use Absinthe.GraphqlWS.Socket,
+          schema: MyAppWeb.Schema,
+          pipeline: {MyAppWeb.GraphqlPipeline, :socket}
+      end
+
   ## Example
 
       defmodule MyAppWeb.GraphqlSocket do
