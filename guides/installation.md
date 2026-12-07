@@ -39,8 +39,35 @@ Now mount the socket in your Phoenix.Endpoint:
 
 ```elixir
 socket "/api/graphql-ws", MyAppWeb.GraphqlWSSocket,
-  websocket: [path: "", subprotocols: ["graphql-transport-ws"]]
+  websocket: [
+    path: "",
+    subprotocols: ["graphql-transport-ws"],
+    max_frame_size: 1_000_000
+  ]
 ```
+
+`max_frame_size` is the largest websocket frame, in bytes, that Phoenix will accept. Phoenix
+defaults to `:infinity`, so set a limit that comfortably fits your largest legitimate GraphQL
+document.
+
+## Pipeline
+
+The socket runs operations through `Absinthe.Pipeline.for_document/2` by default. This is **not**
+the pipeline configured for `Absinthe.Plug`. If your HTTP endpoint customizes its pipeline (custom
+phases, custom error handling) or sets pipeline-related options on `Absinthe.Plug` (such as
+`:analyze_complexity` and `:max_complexity`), provide the equivalent to the socket with the
+`:pipeline` option, otherwise they do not apply to operations sent over the websocket:
+
+```elixir
+defmodule MyAppWeb.GraphqlWSSocket do
+  use Absinthe.GraphqlWS.Socket,
+    schema: MyAppWeb.Schema,
+    pipeline: {MyAppWeb.GraphqlPipeline, :socket}
+end
+```
+
+See the "Pipeline modification" section of `Absinthe.GraphqlWS.Socket` for an example that shares
+one pipeline between `Absinthe.Plug` and the socket.
 
 ## Optional callbacks
 
