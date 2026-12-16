@@ -2,6 +2,12 @@
 
 ## Unpublished
 
+## 0.3.8
+
+- Bug fix: a completed subscription is removed from the socket. The version is
+  bumped so that a hot upgrade, which only reloads applications whose version
+  changed, picks the fix up.
+
 ## 0.3.6
 
 - Update development dependencies
